@@ -512,6 +512,25 @@ def _final_d64_small_monoid(M, Z, S, OUT, Q_START: tl.constexpr,
              result, mask=q_idx[:, None] < N_CTX)
 
 
+def _can_reuse_q_as_output(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> bool:
+    if (
+        torch.is_grad_enabled()
+        or q.requires_grad
+        or not (q.is_contiguous() and k.is_contiguous() and v.is_contiguous())
+    ):
+        return False
+
+    q_storage = q.untyped_storage().data_ptr()
+    q_lo, q_hi = q.storage_offset(), q.storage_offset() + q.numel()
+    for other in (k, v):
+        if other.untyped_storage().data_ptr() == q_storage:
+            other_lo = other.storage_offset()
+            other_hi = other_lo + other.numel()
+            if max(q_lo, other_lo) < min(q_hi, other_hi):
+                return False
+    return True
+
+
 def _twopass_attention_d64_parallel_final(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -532,7 +551,16 @@ def _twopass_attention_d64_parallel_final(
     q_c = q.contiguous()
     k_c = k.contiguous()
     v_c = v.contiguous()
-    out = torch.empty_like(q_c)
+    reuse_q = (
+        os.getenv("ELSA_REUSE_Q_AS_OUT", "0") == "1"
+        and q.dtype == torch.float32
+        and not return_row_state
+        and _can_reuse_q_as_output(q_c, k_c, v_c)
+    )
+    # In inference only, Q is dead after phase 1 has consumed it. Reuse its
+    # storage for O; K/V must be disjoint. This removes one full [B,H,N,D]
+    # allocation without changing any attention arithmetic or launch order.
+    out = q_c if reuse_q else torch.empty_like(q_c)
     bh = batch * heads
     k_blocks = triton.cdiv(seq_len, block_n)
     if (
