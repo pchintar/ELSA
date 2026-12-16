@@ -76,9 +76,11 @@ def main():
                 torch.testing.assert_close(out.double(),ref,atol=2e-4,rtol=2e-4)
                 del out,err
                 ms,peak = measure(fn,args.repeats)
-                if mode == "original":
+                # Compare each mode with the first requested mode. This keeps
+                # focused ablations (e.g. monoid vs all) meaningful.
+                if base is None:
                     base = ms
-                speed = base/ms if base is not None else float("nan")
+                speed = base / ms
                 print(f"{h},{n},{mode},{ms:.6f},{peak:.3f},{max_abs:.3e},{rel:.3e},{speed:.4f}",flush=True)
             del q,k,v,ref
 
