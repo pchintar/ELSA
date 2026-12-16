@@ -559,7 +559,14 @@ def _twopass_attention_d64_parallel_final(
                 q_chunk_size = block_m
     log2_scale = (1.0 / math.sqrt(64)) * 1.4426950408889634
     micro_block_n = 64
-    use_tiled_k_block = block_n > 512
+    # Optional shared-memory-compatible IEEE path for GPUs where a full
+    # 256-wide SIMT dot exceeds the per-CTA shared-memory limit.
+    use_tiled_k_block = block_n > 512 or (
+        q.dtype == torch.float32
+        and input_precision == "ieee"
+        and os.getenv("ELSA_IEEE_TILED_SHORT", "0") == "1"
+        and block_n > micro_block_n
+    )
     absorb_rescale = os.getenv("ELSA_ABSORB_RESCALE", "0") == "1"
     # Partial last q/k block occurs when seq isn't a multiple of block_m/block_n (e.g. ViT
     # (img/patch)^2+1). The phase1 kernels then mask out-of-range keys (scores->-inf) and keep
