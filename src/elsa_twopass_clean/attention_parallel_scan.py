@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Literal, Optional
 
 import torch
@@ -188,6 +189,7 @@ def _phase1_d64_fp32_nomask_kernel(
     LOG2_SCALE: tl.constexpr,
     INPUT_PRECISION: tl.constexpr,
     NEEDS_MASK: tl.constexpr,
+    DIRECT_OUT: tl.constexpr = False,
 ):
     pid_qb = tl.program_id(0)
     pid_bh = tl.program_id(1)
@@ -218,10 +220,16 @@ def _phase1_d64_fp32_nomask_kernel(
     local_z = tl.sum(p, axis=1)
     local_s = tl.dot(p, v, input_precision=INPUT_PRECISION)
 
-    base = ((pid_kb * Q_BLOCKS + pid_qb) * tl.num_programs(1) + pid_bh) * BLOCK_M + offs_m
-    tl.store(M_BUF + base, local_m)
-    tl.store(Z_BUF + base, local_z)
-    tl.store(S_BUF + base[:, None] * 64 + offs_d[None, :], local_s)
+    if DIRECT_OUT:
+        # One key partition already represents the complete attention row.
+        result = tl.where(local_z[:, None] > 0.0, local_s / local_z[:, None], 0.0)
+        out_ptr = S_BUF + (pid_bh * N_CTX + q_idx[:, None]) * 64 + offs_d[None, :]
+        tl.store(out_ptr, result, mask=q_idx[:, None] < N_CTX)
+    else:
+        base = ((pid_kb * Q_BLOCKS + pid_qb) * tl.num_programs(1) + pid_bh) * BLOCK_M + offs_m
+        tl.store(M_BUF + base, local_m)
+        tl.store(Z_BUF + base, local_z)
+        tl.store(S_BUF + base[:, None] * 64 + offs_d[None, :], local_s)
 
 
 @triton.jit
@@ -312,6 +320,7 @@ def _phase1_d64_tiled_fp32_nomask_kernel(
     LOG2_SCALE: tl.constexpr,
     INPUT_PRECISION: tl.constexpr,
     NEEDS_MASK: tl.constexpr,
+    DIRECT_OUT: tl.constexpr = False,
 ):
     pid_qb = tl.program_id(0)
     pid_bh = tl.program_id(1)
@@ -366,10 +375,16 @@ def _phase1_d64_tiled_fp32_nomask_kernel(
         s_run = s_run * alpha[:, None] + local_s * beta[:, None]
         m_run = m_new
 
-    base = ((pid_kb * Q_BLOCKS + pid_qb) * tl.num_programs(1) + pid_bh) * BLOCK_M + offs_m
-    tl.store(M_BUF + base, m_run)
-    tl.store(Z_BUF + base, z_run)
-    tl.store(S_BUF + base[:, None] * 64 + offs_d[None, :], s_run)
+    if DIRECT_OUT:
+        # One key partition already represents the complete attention row.
+        result = tl.where(z_run[:, None] > 0.0, s_run / z_run[:, None], 0.0)
+        out_ptr = S_BUF + (pid_bh * N_CTX + q_idx[:, None]) * 64 + offs_d[None, :]
+        tl.store(out_ptr, result, mask=q_idx[:, None] < N_CTX)
+    else:
+        base = ((pid_kb * Q_BLOCKS + pid_qb) * tl.num_programs(1) + pid_bh) * BLOCK_M + offs_m
+        tl.store(M_BUF + base, m_run)
+        tl.store(Z_BUF + base, z_run)
+        tl.store(S_BUF + base[:, None] * 64 + offs_d[None, :], s_run)
 
 
 @triton.jit
@@ -470,6 +485,30 @@ def _twopass_attention_d64_parallel_final(
     # (img/patch)^2+1). The phase1 kernels then mask out-of-range keys (scores->-inf) and keep
     # partial q loads in-bounds; for the common divisible case this is compiled away (fast path).
     needs_mask = 1 if (seq_len % block_n != 0 or seq_len % block_m != 0) else 0
+    # Opt-in FP32 inference fast path; preserve the original two-pass route
+    # for ablation, other dtypes, multi-partition attention and saved row state.
+    if (
+        os.getenv("ELSA_FUSE_SINGLE", "0") == "1"
+        and q.dtype == torch.float32
+        and k_blocks == 1
+        and not return_row_state
+    ):
+        for q_start in range(0, seq_len, q_chunk_size):
+            q_blocks = triton.cdiv(min(q_chunk_size, seq_len - q_start), block_m)
+            grid = (q_blocks, bh, 1)
+            common = (q_c, k_c, v_c, out, out, out, q_start, seq_len, q_blocks, block_m, block_n)
+            if use_tiled_k_block:
+                _phase1_d64_tiled_fp32_nomask_kernel[grid](
+                    *common, micro_block_n, log2_scale, input_precision, needs_mask,
+                    DIRECT_OUT=True, num_warps=phase1_warps, num_stages=phase1_stages,
+                )
+            else:
+                _phase1_d64_fp32_nomask_kernel[grid](
+                    *common, log2_scale, input_precision, needs_mask,
+                    DIRECT_OUT=True, num_warps=phase1_warps, num_stages=phase1_stages,
+                )
+        return out
+
     max_q_len = min(q_chunk_size, seq_len)
     max_q_blocks = triton.cdiv(max_q_len, block_m)
     max_summary_elems = k_blocks * max_q_blocks * bh * block_m
