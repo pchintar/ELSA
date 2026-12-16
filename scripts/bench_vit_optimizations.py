@@ -65,6 +65,7 @@ def main():
     p.add_argument("--tokens", nargs="+", type=int, default=[197,577,1025,2305,4097])
     p.add_argument("--repeats", type=int, default=10)
     p.add_argument("--modes", nargs="+", choices=list(MODES), default=list(MODES))
+    p.add_argument("--single-k-partition", action="store_true", help="set block_n to the sequence length rounded up to 64, enabling the existing fused one-partition path")
     args = p.parse_args()
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.manual_seed(42)
@@ -74,7 +75,10 @@ def main():
         for n in args.tokens:
             q,k,v = [torch.randn(1,h,n,64,device="cuda",dtype=torch.float32) for _ in range(3)]
             ref = reference(q,k,v)
-            fn = lambda q_in: twopass_attention(q_in,k,v,input_precision="ieee")
+            block_n = ((n + 63) // 64) * 64 if args.single_k_partition else None
+            if block_n is not None:
+                print(f"# single K partition: N={n}, block_n={block_n}", flush=True)
+            fn = lambda q_in: twopass_attention(q_in,k,v,input_precision="ieee",block_n=block_n)
             prepare = lambda: q.clone()
             base = None
             for mode in args.modes:
