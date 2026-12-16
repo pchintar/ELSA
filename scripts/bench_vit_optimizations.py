@@ -27,25 +27,34 @@ def reference(q,k,v):
         for x in q.split(128, dim=-2)
     ], dim=-2)
 
-def measure(fn, repeats):
+def measure(fn, prepare, repeats):
+    # Q-buffer reuse intentionally mutates its input. Supply a fresh Q for
+    # every invocation, while keeping the clone outside the timed interval.
     for _ in range(3):
-        fn()
+        q_run = prepare()
+        out = fn(q_run)
+        torch.cuda.synchronize()
+        del out, q_run
+
+    q_run = prepare()
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()
     before = torch.cuda.memory_allocated()
-    out = fn()
+    out = fn(q_run)
     torch.cuda.synchronize()
     peak = torch.cuda.max_memory_allocated() - before
-    del out
+    del out, q_run
+
     times = []
     for _ in range(repeats):
+        q_run = prepare()
         a,b = torch.cuda.Event(enable_timing=True),torch.cuda.Event(enable_timing=True)
         a.record()
-        out = fn()
+        out = fn(q_run)
         b.record()
         b.synchronize()
         times.append(a.elapsed_time(b))
-        del out
+        del out, q_run
     return statistics.median(times), peak / 2**20
 
 @torch.inference_mode()
@@ -64,20 +73,20 @@ def main():
         for n in args.tokens:
             q,k,v = [torch.randn(1,h,n,64,device="cuda",dtype=torch.float32) for _ in range(3)]
             ref = reference(q,k,v)
-            fn = lambda: twopass_attention(q,k,v,input_precision="ieee")
+            fn = lambda q_in: twopass_attention(q_in,k,v,input_precision="ieee")
+            prepare = lambda: q.clone()
             base = None
             for mode in args.modes:
                 configure(mode)
-                out = fn()
+                q_run = prepare()
+                out = fn(q_run)
                 torch.cuda.synchronize()
                 err = out.double() - ref
                 max_abs = err.abs().max().item()
                 rel = (err.norm()/ref.norm().clamp_min(1e-30)).item()
                 torch.testing.assert_close(out.double(),ref,atol=2e-4,rtol=2e-4)
-                del out,err
-                ms,peak = measure(fn,args.repeats)
-                # Compare each mode with the first requested mode. This keeps
-                # focused ablations (e.g. monoid vs all) meaningful.
+                del out,err,q_run
+                ms,peak = measure(fn,prepare,args.repeats)
                 if base is None:
                     base = ms
                 speed = base / ms
