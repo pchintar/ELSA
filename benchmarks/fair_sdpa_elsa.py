@@ -24,7 +24,6 @@ ELSA_FLAGS = (
     "ELSA_MONOID_MERGE",
     "ELSA_ADAPT_CHUNK",
     "ELSA_REUSE_Q_AS_OUT",
-    "ELSA_IEEE_TILED_SHORT",
 )
 
 MODES = {
@@ -36,7 +35,6 @@ MODES = {
         "ELSA_MONOID_MERGE": "1",
         "ELSA_ADAPT_CHUNK": "1",
         "ELSA_REUSE_Q_AS_OUT": "1",
-        "ELSA_IEEE_TILED_SHORT": "1",
     },
 }
 
@@ -46,7 +44,11 @@ def configure(mode: str) -> None:
     settings = MODES[mode]
     for name in ELSA_FLAGS:
         os.environ[name] = settings.get(name, "0")
-    os.environ.setdefault("ELSA_CHUNK_BUDGET_BYTES", str(8 * MB))
+    # The default short-sequence FP32 kernel requests 136 KiB shared memory,
+    # above the L40S per-CTA limit (99 KiB). Use the same tiled IEEE kernel
+    # route for both ELSA ablations; this changes tiling, not attention math.
+    os.environ["ELSA_IEEE_TILED_SHORT"] = "1"
+    os.environ["ELSA_CHUNK_BUDGET_BYTES"] = str(8 * MB)
 
 
 def prepare_qkv(attn: torch.nn.Module, x: torch.Tensor):
@@ -221,6 +223,7 @@ def main():
 
     print(f"GPU: {torch.cuda.get_device_name(0)} | PyTorch {torch.__version__} | FP32 IEEE")
     print("Native SDPA uses PyTorch's default backend selection; TF32 disabled.")
+    print("ELSA ablations share the L40S-compatible tiled IEEE path; only optimization flags differ.")
     print("image,tokens,qkv_prep_ms,mode,attention_ms,peak_alloc_delta_MiB,"
           "peak_reserved_delta_MiB,attention_block_graph_ms,max_abs")
 
