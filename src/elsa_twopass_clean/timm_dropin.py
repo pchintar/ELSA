@@ -36,7 +36,12 @@ class ElsaTimmVitAttention(nn.Module):
         self.proj_drop = copy.deepcopy(source.proj_drop)
         self.elsa_kwargs = dict(elsa_kwargs or {})
 
-    def forward(self, x: torch.Tensor, attn_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask: Optional[torch.Tensor] = None,
+        is_causal: bool = False,
+    ) -> torch.Tensor:
         if attn_mask is not None:
             raise ValueError("ELSA ViT drop-in currently supports unmasked attention only")
         batch, seq_len, _ = x.shape
@@ -51,7 +56,7 @@ class ElsaTimmVitAttention(nn.Module):
         )
         q, k, v = qkv.unbind(0)
         q, k = self.q_norm(q), self.k_norm(k)
-        y = twopass_attention(q, k, v, **self.elsa_kwargs)
+        y = twopass_attention(q, k, v, is_causal=is_causal, **self.elsa_kwargs)
         y = y.transpose(1, 2).reshape(batch, seq_len, self.attn_dim)
         y = self.norm(y)
         y = self.proj(y)
