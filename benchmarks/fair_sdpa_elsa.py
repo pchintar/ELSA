@@ -121,7 +121,10 @@ def measure_qkv_ms(attn, x, repeats: int) -> float:
 
 
 def measure_attention(attn, q, k, v, mode: str, repeats: int):
-    fn = (lambda q_in: native_attention(q_in, k, v, attn)) if mode == "native_sdpa" else elsa_attention
+    if mode == "native_sdpa":
+        fn = lambda q_in: native_attention(q_in, k, v, attn)
+    else:
+        fn = lambda q_in: elsa_attention(q_in, k, v)
 
     # Warm up/compile.
     for _ in range(3):
