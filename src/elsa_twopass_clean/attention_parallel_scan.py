@@ -465,6 +465,53 @@ def _can_use_d64_parallel_final(
     )
 
 
+@triton.jit
+def _merge_d64_single_rescale(ma, za, sa, mb, zb, sb):
+    a_hi = ma >= mb
+    hi = tl.maximum(ma, mb)
+    lo = tl.minimum(ma, mb)
+    delta = tl.where(hi == -float("inf"), 0.0, lo - hi)
+    w = tl.exp2(delta)
+    zh = tl.where(a_hi, za, zb)
+    zl = tl.where(a_hi, zb, za)
+    sh = tl.where(a_hi[:, None], sa, sb)
+    sl = tl.where(a_hi[:, None], sb, sa)
+    return hi, zh + w * zl, sh + w[:, None] * sl
+
+
+@triton.jit
+def _load_d64_partition(M, Z, S, base, stride, d, PART: tl.constexpr):
+    idx = base + PART * stride
+    return tl.load(M + idx), tl.load(Z + idx), tl.load(S + idx[:, None] * 64 + d[None, :])
+
+
+@triton.jit
+def _final_d64_small_monoid(M, Z, S, OUT, Q_START: tl.constexpr,
+                            N_CTX: tl.constexpr, Q_BLOCKS: tl.constexpr,
+                            BLOCK_M: tl.constexpr, PARTS: tl.constexpr,
+                            ROW_TILE: tl.constexpr):
+    bh = tl.program_id(1)
+    row = tl.program_id(0) * ROW_TILE + tl.arange(0, ROW_TILE)
+    qb = row // BLOCK_M
+    lane = row % BLOCK_M
+    base = (qb * tl.num_programs(1) + bh) * BLOCK_M + lane
+    stride = Q_BLOCKS * tl.num_programs(1) * BLOCK_M
+    d = tl.arange(0, 64)
+    ma, za, sa = _load_d64_partition(M, Z, S, base, stride, d, 0)
+    mb, zb, sb = _load_d64_partition(M, Z, S, base, stride, d, 1)
+    m, z, v = _merge_d64_single_rescale(ma, za, sa, mb, zb, sb)
+    if PARTS >= 3:
+        mc, zc, sc = _load_d64_partition(M, Z, S, base, stride, d, 2)
+        if PARTS == 4:
+            md, zd, sd = _load_d64_partition(M, Z, S, base, stride, d, 3)
+            mc, zc, sc = _merge_d64_single_rescale(mc, zc, sc, md, zd, sd)
+        m, z, v = _merge_d64_single_rescale(m, z, v, mc, zc, sc)
+    q_idx = Q_START + row
+    result = tl.where(z[:, None] > 0.0, v / z[:, None], 0.0)
+    tl.store(OUT + (bh * N_CTX + q_idx[:, None]) * 64 + d[None, :],
+             result, mask=q_idx[:, None] < N_CTX)
+
+
 def _twopass_attention_d64_parallel_final(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -613,21 +660,33 @@ def _twopass_attention_d64_parallel_final(
                 num_warps=phase1_warps,
                 num_stages=phase1_stages,
             )
-        paper_scan_d64_final_reduce(
-            m_buf,
-            z_buf,
-            s_buf,
-            out,
-            row_m if row_m is not None else dummy_state,
-            row_z if row_z is not None else dummy_state,
-            q_start=q_start,
-            seq_len=seq_len,
-            k_blocks=k_blocks,
-            q_blocks=q_blocks,
-            bh=bh,
-            block_m=block_m,
-            store_state=row_m is not None,
-        )
+        if (
+            os.getenv("ELSA_MONOID_MERGE", "0") == "1"
+            and q.dtype == torch.float32
+            and 2 <= k_blocks <= 4
+            and not return_row_state
+            and block_m % 8 == 0
+        ):
+            _final_d64_small_monoid[(q_blocks * block_m // 8, bh)](
+                m_buf, z_buf, s_buf, out, q_start, seq_len,
+                q_blocks, block_m, k_blocks, 8, num_warps=4,
+            )
+        else:
+            paper_scan_d64_final_reduce(
+                m_buf,
+                z_buf,
+                s_buf,
+                out,
+                row_m if row_m is not None else dummy_state,
+                row_z if row_z is not None else dummy_state,
+                q_start=q_start,
+                seq_len=seq_len,
+                k_blocks=k_blocks,
+                q_blocks=q_blocks,
+                bh=bh,
+                block_m=block_m,
+                store_state=row_m is not None,
+            )
 
     if return_row_state and return_contiguous_inputs:
         return out, row_m, row_z, q_c, k_c, v_c
