@@ -321,6 +321,7 @@ def _phase1_d64_tiled_fp32_nomask_kernel(
     INPUT_PRECISION: tl.constexpr,
     NEEDS_MASK: tl.constexpr,
     DIRECT_OUT: tl.constexpr = False,
+    ABSORB_RESCALE: tl.constexpr = False,
 ):
     pid_qb = tl.program_id(0)
     pid_bh = tl.program_id(1)
@@ -360,19 +361,28 @@ def _phase1_d64_tiled_fp32_nomask_kernel(
             v = tl.load(V + pid_bh * N_CTX * 64 + k_idx[:, None] * 64 + offs_d[None, :]).to(tl.float32)
             scores = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
         local_m = tl.max(scores, axis=1)
-        # A fully-masked micro-block (all keys past N_CTX) has local_m=-inf; exp2(-inf-(-inf))
-        # would be NaN, and NaN*beta(0) poisons the running state. Force its p (hence local_z,
-        # local_s, beta) to 0 so the block contributes nothing. Partial blocks need no guard
-        # (masked lanes get exp2(-inf-finite)=0). No-op for the divisible/unmasked path.
-        p = tl.where(local_m[:, None] == float("-inf"), 0.0, tl.exp2(scores - local_m[:, None]))
-        local_z = tl.sum(p, axis=1)
-        local_s = tl.dot(p, v, input_precision=INPUT_PRECISION)
-
-        m_new = tl.maximum(m_run, local_m)
-        alpha = tl.where(z_run > 0.0, tl.exp2(m_run - m_new), 0.0)
-        beta = tl.exp2(local_m - m_new)
-        z_run = z_run * alpha + local_z * beta
-        s_run = s_run * alpha[:, None] + local_s * beta[:, None]
+        if ABSORB_RESCALE:
+            # Anchor the incoming weights directly to the merged maximum.
+            m_new = tl.maximum(m_run, local_m)
+            m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
+            p = tl.exp2(scores - m_safe[:, None])
+            alpha = tl.where(z_run > 0.0, tl.exp2(m_run - m_safe), 0.0)
+            z_run = z_run * alpha + tl.sum(p, axis=1)
+            s_run = tl.dot(p, v, s_run * alpha[:, None], input_precision=INPUT_PRECISION)
+        else:
+            # A fully-masked micro-block (all keys past N_CTX) has local_m=-inf; exp2(-inf-(-inf))
+            # would be NaN, and NaN*beta(0) poisons the running state. Force its p (hence local_z,
+            # local_s, beta) to 0 so the block contributes nothing. Partial blocks need no guard
+            # (masked lanes get exp2(-inf-finite)=0). No-op for the divisible/unmasked path.
+            p = tl.where(local_m[:, None] == float("-inf"), 0.0, tl.exp2(scores - local_m[:, None]))
+            local_z = tl.sum(p, axis=1)
+            local_s = tl.dot(p, v, input_precision=INPUT_PRECISION)
+    
+            m_new = tl.maximum(m_run, local_m)
+            alpha = tl.where(z_run > 0.0, tl.exp2(m_run - m_new), 0.0)
+            beta = tl.exp2(local_m - m_new)
+            z_run = z_run * alpha + local_z * beta
+            s_run = s_run * alpha[:, None] + local_s * beta[:, None]
         m_run = m_new
 
     if DIRECT_OUT:
@@ -481,6 +491,7 @@ def _twopass_attention_d64_parallel_final(
     log2_scale = (1.0 / math.sqrt(64)) * 1.4426950408889634
     micro_block_n = 64
     use_tiled_k_block = block_n > 512
+    absorb_rescale = os.getenv("ELSA_ABSORB_RESCALE", "0") == "1"
     # Partial last q/k block occurs when seq isn't a multiple of block_m/block_n (e.g. ViT
     # (img/patch)^2+1). The phase1 kernels then mask out-of-range keys (scores->-inf) and keep
     # partial q loads in-bounds; for the common divisible case this is compiled away (fast path).
@@ -500,7 +511,8 @@ def _twopass_attention_d64_parallel_final(
             if use_tiled_k_block:
                 _phase1_d64_tiled_fp32_nomask_kernel[grid](
                     *common, micro_block_n, log2_scale, input_precision, needs_mask,
-                    DIRECT_OUT=True, num_warps=phase1_warps, num_stages=phase1_stages,
+                    DIRECT_OUT=True, ABSORB_RESCALE=absorb_rescale,
+                    num_warps=phase1_warps, num_stages=phase1_stages,
                 )
             else:
                 _phase1_d64_fp32_nomask_kernel[grid](
@@ -559,6 +571,7 @@ def _twopass_attention_d64_parallel_final(
                 log2_scale,
                 input_precision,
                 needs_mask,
+                ABSORB_RESCALE=absorb_rescale,
                 num_warps=phase1_warps,
                 num_stages=phase1_stages,
             )
