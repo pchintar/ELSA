@@ -535,6 +535,28 @@ def _twopass_attention_d64_parallel_final(
     out = torch.empty_like(q_c)
     bh = batch * heads
     k_blocks = triton.cdiv(seq_len, block_n)
+    if (
+        os.getenv("ELSA_ADAPT_CHUNK", "0") == "1"
+        and q.dtype == torch.float32
+        and not return_row_state
+    ):
+        # Bound the summary workspace and keep a sequence-independent chunk cap.
+        # In the fused one-partition case no summary workspace is allocated.
+        budget = int(os.getenv("ELSA_CHUNK_BUDGET_BYTES", str(8 * 1024 * 1024)))
+        if budget <= 0:
+            raise ValueError("ELSA_CHUNK_BUDGET_BYTES must be positive")
+        cap = max(block_m, (4096 // block_m) * block_m)
+        full = triton.cdiv(seq_len, block_m) * block_m
+        if k_blocks == 1 and os.getenv("ELSA_FUSE_SINGLE", "0") == "1":
+            q_chunk_size = min(full, cap)
+        else:
+            bytes_per_tile = bh * k_blocks * block_m * (64 * q.element_size() + 8)
+            tiles = budget // bytes_per_tile
+            if tiles > 0:
+                q_chunk_size = min(full, cap, tiles * block_m)
+            else:
+                # One tile is the irreducible minimum.
+                q_chunk_size = block_m
     log2_scale = (1.0 / math.sqrt(64)) * 1.4426950408889634
     micro_block_n = 64
     use_tiled_k_block = block_n > 512
